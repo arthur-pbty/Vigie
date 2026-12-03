@@ -24,9 +24,11 @@ identifiant et le même mot de passe. L'interface est en français.
 > session, formats) est testé sous Linux avec Swift 6.4 : 147 tests, 0 échec.
 > La connexion et la session sont testées contre de vrais serveurs Uptime
 > Kuma lancés dans Docker : 16 tests, 0 échec, sur **2.5.13** et sur
-> **1.23.17**. La compilation iOS, les tests sur simulateur et l'IPA ne
-> peuvent être produits que par Codemagic : ils n'ont pas encore été exécutés,
-> et aucun écran n'a été vu sur un iPhone. Voir « Limites connues ».
+> **1.23.17**. Le build Codemagic n° 1 est vert : 144 tests du cœur sur macOS
+> (les 3 autres ne concernent que Linux), 7 tests iOS sur simulateur,
+> compilation Release sans avertissement, IPA SideStore avec le groupe d'apps
+> du widget. L'app n'a pas encore été essayée sur un iPhone. Voir « Limites
+> connues ».
 
 ## Sommaire
 
@@ -405,10 +407,9 @@ location / {
 
 ## Limites connues
 
-- **Préparé sous Linux.** La compilation iOS, les aperçus SwiftUI, les tests
-  sur simulateur et l'IPA n'ont pas été exécutés : ils le seront au premier
-  build Codemagic, qui peut révéler des erreurs de compilation à corriger.
-  Aucun écran n'a été vu sur un iPhone.
+- **Préparé sous Linux.** La compilation iOS, les tests sur simulateur et
+  l'IPA passent sur Codemagic, mais les aperçus SwiftUI n'ont jamais été
+  affichés et aucun écran n'a encore été vu sur un iPhone.
 - Le protocole Socket.IO d'Uptime Kuma n'est pas une API publique : une
   future version peut le changer. Les versions 1.23.17 et 2.5.13 sont
   vérifiées par les tests contre de vrais serveurs.
@@ -422,17 +423,23 @@ location / {
 
 ## Publication sur GitHub
 
-Le dossier n'est pas encore un dépôt git. Pour le publier :
+Le dépôt est privé : `https://github.com/arthur-pbty/Vigie`, branche `main`.
+
+Codemagic y accède par une clé de déploiement en lecture seule
+(« Codemagic (lecture seule) » dans les réglages du dépôt) : l'application a
+été ajoutée par l'API de Codemagic, qui ne passe pas par l'intégration
+GitHub. Pour couper cet accès, supprimer la clé dans GitHub
+(`Settings > Deploy keys`).
+
+Pour publier une évolution :
 
 ```bash
-git init
 git add .
-git commit -m "Vigie 1.0.0"
-git branch -M main
-git remote add origin https://github.com/<compte>/Vigie.git
-git push -u origin main
+git commit -m "Description de l'évolution"
+git push origin main
 ```
 
-Vérifier avant chaque push qu'aucun fichier local, certificat ou secret ne
-figure dans `git status` (`.gitignore` exclut déjà le projet Xcode généré et
-les dossiers de build).
+Puis lancer le workflow dans Codemagic. Vérifier avant chaque push qu'aucun
+fichier local, certificat ou secret ne figure dans `git status`
+(`.gitignore` exclut déjà le projet Xcode généré, les IPA et les dossiers de
+build).
