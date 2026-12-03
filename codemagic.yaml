@@ -1,0 +1,169 @@
+# Vigie — compilation iOS non signée pour installation personnelle.
+#
+# Ce workflow ne signe pas l'application : il produit un IPA non signé que
+# SideStore signe localement avec l'identifiant Apple de l'utilisateur.
+# Aucun certificat, profil ou identifiant Apple n'est stocké ici.
+#
+# Déclenchement manuel depuis Codemagic (bouton « Start new build »).
+
+workflows:
+  ios-unsigned:
+    name: Vigie — build non signé (SideStore)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        XCODE_PROJECT: Vigie.xcodeproj
+        SCHEME: Vigie
+        APP_NAME: Vigie
+        BUNDLE_ID: fr.arthurp.vigie
+    cache:
+      cache_paths:
+        - $HOME/Library/Caches/Homebrew
+
+    scripts:
+      - name: Installer XcodeGen
+        script: |
+          set -e
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          xcodegen --version
+
+      - name: Générer le projet Xcode
+        script: |
+          set -e
+          xcodegen generate --spec project.yml
+          xcodebuild -list -project "$XCODE_PROJECT"
+
+      - name: Résoudre les dépendances
+        script: |
+          set -e
+          # Aucune dépendance externe : Vigie n'utilise que les frameworks
+          # Apple. Cette étape vérifie malgré tout la résolution du projet.
+          xcodebuild -resolvePackageDependencies \
+            -project "$XCODE_PROJECT" \
+            -scheme "$SCHEME"
+
+      - name: Vérifier le format (informatif)
+        script: |
+          # Même règle que scripts/check.sh. L'étape n'arrête pas le build :
+          # Codemagic est le seul moyen de produire l'IPA, et une version de
+          # swift-format différente de celle du poste ne doit pas bloquer
+          # l'installation. Les écarts apparaissent dans ce journal.
+          if xcrun --find swift-format >/dev/null 2>&1; then
+            xcrun swift-format lint --strict -r Sources Shared Widget Tests \
+              || echo "⚠︎ Écarts de format : lancez swift format format -i -r Sources Shared Widget Tests"
+          else
+            echo "swift-format absent de cette version de Xcode : vérification ignorée."
+          fi
+
+      - name: Tests du cœur (SwiftPM)
+        script: |
+          set -euo pipefail
+          # Protocole Socket.IO, modèles Uptime Kuma, session et formats :
+          # les mêmes tests que sous Linux (scripts/check.sh). Les tests
+          # contre un vrai serveur (VigieLiveTests) sont ignorés faute de
+          # VIGIE_LIVE_URL ; ils se lancent avec scripts/live-test.sh.
+          swift test --filter VigieCoreTests
+
+      - name: Exécuter les tests unitaires
+        script: |
+          set -euo pipefail
+          SIMULATOR_NAME=$(xcrun simctl list devices available \
+            | sed -n 's/^[[:space:]]*\(iPhone [^(]*\) (.*/\1/p' \
+            | head -n 1 \
+            | xargs)
+          if [ -z "$SIMULATOR_NAME" ]; then
+            echo "Aucun simulateur iPhone disponible sur cette image macOS."
+            exit 1
+          fi
+          echo "Simulateur utilisé : $SIMULATOR_NAME"
+          xcodebuild test \
+            -project "$XCODE_PROJECT" \
+            -scheme "$SCHEME" \
+            -destination "platform=iOS Simulator,name=$SIMULATOR_NAME" \
+            -derivedDataPath build/DerivedData \
+            -resultBundlePath build/VigieTests.xcresult \
+            CODE_SIGNING_ALLOWED=NO
+
+      - name: Compiler l'application en Release (non signée)
+        script: |
+          set -euo pipefail
+          xcodebuild build \
+            -project "$XCODE_PROJECT" \
+            -scheme "$SCHEME" \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build/DerivedData \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            DEVELOPMENT_TEAM=""
+
+      - name: Vérifier l'application compilée
+        script: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/Vigie.app"
+          test -d "$APP_PATH" || { echo "Application introuvable : $APP_PATH"; exit 1; }
+          test -f "$APP_PATH/Vigie" || { echo "Exécutable introuvable"; exit 1; }
+          lipo -info "$APP_PATH/Vigie"
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "$APP_PATH/Info.plist"
+          /usr/libexec/PlistBuddy -c "Print :MinimumOSVersion" "$APP_PATH/Info.plist"
+
+      - name: Empaqueter l'IPA non signé
+        script: |
+          set -euo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/Vigie.app"
+          rm -rf build/unsigned
+          mkdir -p build/unsigned/Payload
+          cp -R "$APP_PATH" build/unsigned/Payload/
+          cd build/unsigned
+          zip -qry ../Vigie-unsigned.ipa Payload
+          cd -
+          test -f build/Vigie-unsigned.ipa
+          echo "IPA non signé créé :"
+          ls -lh build/Vigie-unsigned.ipa
+          unzip -l build/Vigie-unsigned.ipa | head -20
+
+      - name: Empaqueter l'IPA SideStore (entitlements intégrés)
+        script: |
+          # Variante de l'IPA ci-dessus, signée « ad hoc » avec les
+          # entitlements de Config/ : SideStore les lit pour demander le
+          # groupe d'apps partagé avec le widget, puis re-signe l'app avec
+          # l'identifiant de l'utilisateur.
+          # L'IPA non signé reste produit à l'identique : si cette étape
+          # échoue, le build continue.
+          set -uo pipefail
+          APP_PATH="build/DerivedData/Build/Products/Release-iphoneos/Vigie.app"
+          # `set -e` ne s'applique pas dans une fonction appelée par `if` :
+          # chaque commande est vérifiée explicitement.
+          package_sidestore() {
+            local app="build/sidestore/Payload/Vigie.app"
+            rm -rf build/sidestore build/Vigie-sidestore.ipa || return 1
+            mkdir -p build/sidestore/Payload || return 1
+            cp -R "$APP_PATH" build/sidestore/Payload/ || return 1
+            codesign --force --sign - --timestamp=none \
+              --entitlements Config/VigieWidget.entitlements \
+              "$app/PlugIns/VigieWidget.appex" || return 1
+            codesign --force --sign - --timestamp=none \
+              --entitlements Config/Vigie.entitlements \
+              "$app" || return 1
+            echo "Entitlements intégrés :"
+            codesign -d --entitlements - "$app" || return 1
+            codesign -d --entitlements - "$app/PlugIns/VigieWidget.appex" || return 1
+            (cd build/sidestore && zip -qry ../Vigie-sidestore.ipa Payload) || return 1
+            ls -lh build/Vigie-sidestore.ipa
+          }
+          if ! package_sidestore; then
+            echo "⚠︎ IPA SideStore non produit : utilisez Vigie-unsigned.ipa."
+            rm -f build/Vigie-sidestore.ipa
+          fi
+
+    artifacts:
+      - build/Vigie-unsigned.ipa
+      - build/Vigie-sidestore.ipa
+      - build/VigieTests.xcresult
